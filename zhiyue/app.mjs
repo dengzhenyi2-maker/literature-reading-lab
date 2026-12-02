@@ -2,6 +2,7 @@ import {openStore,backup,recover,download} from './store.mjs';
 import {importPdf} from './pdf.mjs';
 import {ask} from './api.mjs';
 import {context,protocol,unpack} from './protocol.mjs';
+import {messageHtml,visibleDraft} from './markdown.mjs';
 const $=id=>document.getElementById(id);
 const node=(tag,text)=>{const el=document.createElement(tag);if(text!==undefined)el.textContent=text;return el};
 const button=(label,action)=>{const el=node('button',label);el.type='button';el.onclick=()=>run(action);return el};
@@ -37,17 +38,32 @@ function newChat(ids=[]){
  const chat={id:uid(),title:'新对话',docs:ids,messages:[],mode:state.settings.mode??'教师带读',updated:Date.now()};
  state.chats.push(chat);state.settings.active=chat.id;return chat;
 }
-function displayMessage(container,message){
+function displayMessage(container,message,streaming=false){
  container.className='message';
- const parts=message.text.split(/(\[D\d+:p\d+\])/g);
- parts.forEach((part,index)=>{
-  const ref=message.sources?.find(s=>'['+s.ref+']'===part);
-  if(index%2&&ref)container.append(button('原文 '+ref.ref.replace(':p',' · 第 ')+' 页',()=>showPdf(ref.doc,ref.page)));
-  else container.append(document.createTextNode(part));
- });
+ if(message.role==='user'){
+  container.textContent=message.text;
+  return;
+ }
+ container.classList.add('markdown');
+ // Markdown escapes raw HTML. Citation controls are created as DOM nodes.
+ container.innerHTML=messageHtml(message.text,streaming);
+ if(!message.sources?.length)return;
+ const sources=new Map(message.sources.map(source=>['['+source.ref+']',source]));
+ const walker=document.createTreeWalker(container,NodeFilter.SHOW_TEXT);
+ const cited=[];
+ while(walker.nextNode()){
+  const item=walker.currentNode;
+  if(!item.parentElement.closest('a,code,pre')&&/\[D\d+:p\d+\]/.test(item.data))cited.push(item);
+ }
+ for(const item of cited){
+  const parts=item.data.split(/(\[D\d+:p\d+\])/g);
+  item.replaceWith(...parts.map(part=>{
+   const ref=sources.get(part);
+   return ref?button('原文 '+ref.ref.replace(':p',' · 第 ')+' 页',()=>showPdf(ref.doc,ref.page)):part;
+  }));
+ }
 }
 function render(){
- document.documentElement.dataset.theme=state.settings.theme??'system';
  const chat=active();
  const linked=docs();
  $('title').textContent=chat?.title??'学术阅读';
@@ -67,7 +83,7 @@ function render(){
  for(const [index,m] of (chat?.messages??[]).entries()){
   const article=node('article');article.className=m.role;
   article.append(node('small',m.role==='user'?'我':'知阅'));
-  const content=node('div');displayMessage(content,m);article.append(content);
+  const content=node('div');displayMessage(content,m,m.partial);article.append(content);
   if(m.partial)article.append(node('small','生成未完成'));
   const actions=node('footer');
   actions.append(button('复制',()=>navigator.clipboard.writeText(m.text)),button('加入笔记',()=>editNote({id:uid(),doc:linked[0]?.id??null,kind:m.role==='user'?'我的理解':'AI 讲解',text:m.text,chat:chat.id,message:index,created:Date.now()})));
@@ -107,11 +123,12 @@ async function generate(text,chat=active()){
  chat.updated=Date.now();
  const signalSource=new AbortController();controller=signalSource;
  $('send').hidden=true;$('stop').hidden=false;
- let timer,partial='';
+ let timer,partial='',sourceRefs=[];
  try {
   await persist();$('question').value='';
   const linked=docs(chat);
   const sources=context(linked,text,chat.reading?.current);
+  sourceRefs=sources.map(({doc,ref,page})=>({doc,ref,page}));
   const metadata=linked.map((d,i)=>({source:'D'+(i+1),title:d.title,outline:d.outline,pages:d.pages.length,textPages:d.pages.filter(Boolean).length}));
   const history=chat.messages.filter(m=>!m.partial).slice(-14).map(m=>({role:m.role,content:m.text.slice(0,3500)}));
   const instructions=protocol+'\n当前模式：'+chat.mode+'\n偏好：'+(state.settings.preference??'')+'\n阅读状态：'+JSON.stringify(chat.reading??{});
@@ -120,14 +137,16 @@ async function generate(text,chat=active()){
   const draft=node('article'),content=node('div');draft.className='assistant';content.className='message';draft.append(node('small','知阅'),content);$('feed').append(draft);
   timer=setTimeout(()=>signalSource.abort('timeout'),90000);
   const result=await ask({token:password,messages,signal:signalSource.signal,onText:value=>{
-   partial=value;content.textContent=value.split('<reading>')[0];$('feed').scrollTop=$('feed').scrollHeight;
+   partial=visibleDraft(value);
+   displayMessage(content,{role:'assistant',text:partial,sources:sourceRefs},true);
+   $('feed').scrollTop=$('feed').scrollHeight;
   }});
   const answer=unpack(result.text);
   if(answer.state){chat.reading=answer.state;recordAssessment(answer.state.assessment,chat,text)}
-  chat.messages.push({role:'assistant',text:answer.text,reading:answer.state,usage:result.usage,sources:sources.map(({doc,ref,page})=>({doc,ref,page}))});
+  chat.messages.push({role:'assistant',text:visibleDraft(answer.text),reading:answer.state,usage:result.usage,sources:sourceRefs});
   status(result.usage?.total_tokens?'本次使用 '+result.usage.total_tokens+' Token':'回答已保存');
  }catch(error){
-  if(partial)chat.messages.push({role:'assistant',text:partial.split('<reading>')[0],partial:true});
+  if(partial)chat.messages.push({role:'assistant',text:partial,partial:true,sources:sourceRefs});
   status(signalSource.signal.aborted?(signalSource.signal.reason==='timeout'?'请求超时，可重新生成。':'已停止生成'):(error instanceof TypeError?'网络或接口异常，请检查连接后重试。':error.message));
  }finally{
   clearTimeout(timer);controller=null;$('send').hidden=false;$('stop').hidden=true;await persist();
@@ -265,11 +284,8 @@ function knowledge(){
 function settings(){
  const body=modal('设置与备份');
  const credential=field(body,'Worker 访问密码（此标签页会话有效）',sessionStorage.getItem('zhiyue-access')??'','password');
- const theme=select(['system','light','dark'],state.settings.theme??'system');
- theme.setAttribute('aria-label','主题');
- [...theme.options].forEach((o,i)=>o.textContent=['跟随系统','浅色','深色'][i]);body.append(theme);
  const pref=field(body,'教学偏好',state.settings.preference??'');
- body.append(button('保存设置',async()=>{if(credential.value.trim())sessionStorage.setItem('zhiyue-access',credential.value.trim());else sessionStorage.removeItem('zhiyue-access');state.settings.theme=theme.value;state.settings.preference=pref.value.trim();await persist();$('dialog').close()}));
+ body.append(button('保存设置',async()=>{if(credential.value.trim())sessionStorage.setItem('zhiyue-access',credential.value.trim());else sessionStorage.removeItem('zhiyue-access');state.settings.preference=pref.value.trim();await persist();$('dialog').close()}));
  body.append(node('p','数据保存在当前浏览器。清除站点数据、换设备或换域名之前，请先导出备份。'));
  navigator.storage?.estimate().then(({usage,quota})=>body.append(node('p','站点存储约 '+Math.round(usage/1048576)+' MB / '+Math.round(quota/1048576)+' MB'))).catch(()=>{});
  const total=state.chats.reduce((sum,c)=>sum+c.messages.reduce((n,m)=>n+(m.usage?.total_tokens??0),0),0);
