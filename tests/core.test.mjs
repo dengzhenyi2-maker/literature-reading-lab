@@ -4,6 +4,7 @@ import {context,unpack} from '../zhiyue/protocol.mjs';
 import {ask} from '../zhiyue/api.mjs';
 import {backup,blank,recover} from '../zhiyue/store.mjs';
 import worker from '../worker/worker.mjs';
+import {messageHtml,visibleDraft} from '../zhiyue/markdown.mjs';
 
 test('检索定位长文献后段并保存来源编号',()=>{
  const docs=[{id:'one',pages:['开头', '教育治理 '.repeat(2500), '信度与效度']}];
@@ -49,4 +50,26 @@ test('候选 Worker 的来源、访问密码和频率限制',async()=>{
  assert.equal((await worker.fetch(request('POST','https://example.com','test'),env)).status,400);
  env.CHAT_LIMIT.limit=async()=>({success:false});
  assert.equal((await worker.fetch(request('POST','https://example.com','test'),env)).status,429);
+});
+test('历史回答正确渲染 Markdown 并保留原文定位',()=>{
+ const html=messageHtml('### 方法\n\n**关键概念** [D1:p2]\n\n> 原文\n\n- 要点');
+ assert.match(html,/<h3>方法<\/h3>/);
+ assert.match(html,/<strong>关键概念<\/strong> \[D1:p2\]/);
+ assert.match(html,/<blockquote>/);
+ assert.match(html,/<li>要点<\/li>/);
+});
+
+test('Markdown 转义 HTML、禁止危险链接并禁止远程图片加载',()=>{
+ const html=messageHtml('<script>test</script>\n\n[链接](javascript:alert%281%29)\n\n![替代文字](https://example.com/image.png)');
+ assert.match(html,/&lt;script&gt;/);
+ assert.match(html,/替代文字/);
+ assert.doesNotMatch(html,/<(?:script|img)|href=/i);
+ assert.match(messageHtml('[论文](https://example.com)'),/href="https:\/\/example\.com"/);
+});
+
+test('流式回答隐藏未完成的粗体标记和教学状态',()=>{
+ assert.equal(messageHtml('**关键',true),'<p>关键</p>\n');
+ assert.equal(messageHtml('**关键**',true),'<p><strong>关键</strong></p>\n');
+ assert.equal(visibleDraft('正文\n<read'),'正文\n');
+ assert.equal(visibleDraft('正文\n<reading>{"current":"方法"}'),'正文\n');
 });
