@@ -1,0 +1,12 @@
+name = "literature-reading-api"
+main = "worker.mjs"
+compatibility_date = "2026-11-01"
+
+[vars]
+ALLOWED_ORIGINS = "https://dengzhenyi2-maker.github.io"
+DEEPSEEK_MODEL = "deepseek-flash"
+
+[[ratelimits]]
+name = "CHAT_LIMIT"
+namespace_id = "1011"
+simple = { limit = 12, period = 60 }
